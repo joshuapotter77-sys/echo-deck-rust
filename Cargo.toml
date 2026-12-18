@@ -2,7 +2,7 @@
 name = "echo-deck-rs"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.95"
 
 [dependencies]
 anyhow = "1"
@@ -16,9 +16,20 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rand = "0.9"
+symphonia = { version = "0.5", features = ["ogg", "mkv", "aac", "isomp4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true
