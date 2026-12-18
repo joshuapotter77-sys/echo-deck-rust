@@ -1,5 +1,5 @@
 # Echo Deck Rust
 
-Later player-card and progress-update checkpoint. This version preserves the public-facing player work without site-specific integration.
+Standalone preview packaging: sample environment with empty test credentials and updated setup notes. See the current branch for full install instructions.
 
 This historical checkpoint is for review, not a verified release. Use a separate test application and server; never connect it to production data.
