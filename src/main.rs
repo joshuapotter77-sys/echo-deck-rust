@@ -209,9 +209,23 @@ async fn main() -> Result<()> {
     .framework(framework)
     .await?;
     let shards = client.shard_manager.clone();
+    let voice = client
+        .data
+        .read()
+        .await
+        .get::<songbird::SongbirdKey>()
+        .cloned();
     tokio::select! {
         result = client.start() => result.context("Discord connection stopped.")?,
-        _ = shutdown_signal() => shards.shutdown_all().await,
+        _ = shutdown_signal() => {
+            if let Some(voice) = voice {
+                let guilds = voice.iter().map(|(guild, _)| guild).collect::<Vec<_>>();
+                let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                    for guild in guilds { let _ = voice.remove(guild).await; }
+                }).await;
+            }
+            shards.shutdown_all().await;
+        },
     }
     Ok(())
 }

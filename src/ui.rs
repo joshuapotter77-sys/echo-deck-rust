@@ -174,8 +174,11 @@ fn rows(values: Vec<String>) -> String {
 }
 
 fn may_manage(member: Option<&Member>) -> bool {
-    member
-        .and_then(|m| m.permissions)
+    manager_permission(member.and_then(|member| member.permissions))
+}
+
+fn manager_permission(permissions: Option<Permissions>) -> bool {
+    permissions
         .is_some_and(|p| p.intersects(Permissions::ADMINISTRATOR | Permissions::MANAGE_GUILD))
 }
 
@@ -585,4 +588,19 @@ async fn submitted(ctx: &Context, data: &Data, i: &ModalInteraction) -> Result<(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_members_do_not_get_manager_controls() {
+        assert!(!manager_permission(None));
+        assert!(!manager_permission(Some(
+            Permissions::SPEAK | Permissions::CONNECT
+        )));
+        assert!(manager_permission(Some(Permissions::MANAGE_GUILD)));
+        assert!(manager_permission(Some(Permissions::ADMINISTRATOR)));
+    }
 }

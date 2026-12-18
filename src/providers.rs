@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
@@ -59,25 +60,127 @@ fn spotify_embed(html: &str) -> Result<Vec<String>> {
     Ok(tracks)
 }
 
-pub async fn search_terms(http: &reqwest::Client, url: &Url) -> Result<Option<Vec<String>>> {
-    let host = url.host_str().unwrap_or_default();
-    if !matches!(
+fn supported_host(host: &str) -> bool {
+    matches!(
         host,
         "open.spotify.com"
             | "play.spotify.com"
+            | "spotify.link"
+            | "link.tospotify.com"
             | "music.apple.com"
             | "www.deezer.com"
             | "deezer.com"
-    ) {
+            | "link.deezer.com"
+            | "dzr.page.link"
+            | "tidal.com"
+            | "www.tidal.com"
+            | "listen.tidal.com"
+            | "music.amazon.com"
+            | "music.amazon.co.uk"
+            | "music.amazon.com.au"
+            | "music.amazon.ca"
+            | "music.amazon.de"
+            | "pandora.com"
+            | "www.pandora.com"
+            | "napster.com"
+            | "audiomack.com"
+            | "www.audiomack.com"
+            | "music.yandex.com"
+            | "song.link"
+            | "album.link"
+            | "odesli.co"
+            | "geo.music.apple.com"
+    )
+}
+
+fn allowed_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && supported_host(url.host_str().unwrap_or_default())
+}
+
+async fn follow_short_link(http: &reqwest::Client, mut url: Url) -> Result<Url> {
+    for _ in 0..5 {
+        if !allowed_url(&url) {
+            bail!("The short link left its supported providers.");
+        }
+        if !matches!(
+            url.host_str(),
+            Some(
+                "spotify.link"
+                    | "link.tospotify.com"
+                    | "link.deezer.com"
+                    | "dzr.page.link"
+                    | "geo.music.apple.com"
+            )
+        ) {
+            return Ok(url);
+        }
+        let response = http.get(url.clone()).send().await?;
+        if !response.status().is_redirection() {
+            bail!("The short link did not resolve to a supported provider.");
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .context("Missing redirect target.")?;
+        url = url.join(location.to_str()?)?;
+    }
+    bail!("Too many redirects in that short link.")
+}
+
+fn fallback_title(html: &str) -> Result<Vec<String>> {
+    let tags = Regex::new(r"(?is)<meta\s+[^>]*>")?;
+    let attrs = Regex::new(r#"(?is)(property|name|content)\s*=\s*["']([^"']*)["']"#)?;
+    for tag in tags.find_iter(html) {
+        let mut title = false;
+        let mut content = "";
+        for attr in attrs.captures_iter(tag.as_str()) {
+            match attr.get(1).unwrap().as_str().to_ascii_lowercase().as_str() {
+                "property" | "name" => {
+                    title |= matches!(&attr[2], "og:title" | "twitter:title" | "apple:title")
+                }
+                "content" => content = attr.get(2).unwrap().as_str(),
+                _ => {}
+            }
+        }
+        if title && !content.trim().is_empty() {
+            let title = content
+                .replace("&amp;", "&")
+                .replace("&#39;", "'")
+                .replace("&quot;", "\"");
+            let normalized = title.trim();
+            if [
+                "tidal",
+                "amazon music",
+                "apple music",
+                "pandora",
+                "odesli",
+                "audiomack",
+                "napster",
+            ]
+            .iter()
+            .any(|brand| normalized.eq_ignore_ascii_case(brand))
+            {
+                continue;
+            }
+            return Ok(vec![normalized.chars().take(240).collect()]);
+        }
+    }
+    bail!("The provider page did not expose track details.")
+}
+
+pub async fn search_terms(http: &reqwest::Client, url: &Url) -> Result<Option<Vec<String>>> {
+    if !supported_host(url.host_str().unwrap_or_default()) {
         return Ok(None);
     }
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !allowed_url(url) {
         bail!("Use the provider's HTTPS music link.");
     }
+    let url = follow_short_link(http, url.clone()).await?;
+    let host = url.host_str().unwrap_or_default();
     let parts: Vec<_> = url
         .path_segments()
         .into_iter()
@@ -118,6 +221,10 @@ pub async fn search_terms(http: &reqwest::Client, url: &Url) -> Result<Option<Ve
                 .query_pairs()
                 .find(|(name, _)| name == "i")
                 .map(|(_, v)| v.into_owned());
+            if parts.contains(&"playlist") {
+                let bytes = body(http, url.clone()).await?;
+                return Ok(Some(fallback_title(std::str::from_utf8(&bytes)?)?));
+            }
             let id = linked
                 .as_deref()
                 .or_else(|| parts.last().copied())
@@ -141,7 +248,7 @@ pub async fn search_terms(http: &reqwest::Client, url: &Url) -> Result<Option<Ve
                 .take(MAX_COLLECTION)
                 .collect()
         }
-        _ => {
+        "deezer.com" | "www.deezer.com" => {
             let [kind, id] = parts
                 .get(parts.len().saturating_sub(2)..)
                 .unwrap_or_default()
@@ -168,6 +275,10 @@ pub async fn search_terms(http: &reqwest::Client, url: &Url) -> Result<Option<Ve
                     .take(MAX_COLLECTION)
                     .collect()
             }
+        }
+        _ => {
+            let bytes = body(http, url.clone()).await?;
+            fallback_title(std::str::from_utf8(&bytes)?)?
         }
     };
     tracks.retain(|value| !value.is_empty());

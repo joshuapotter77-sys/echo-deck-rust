@@ -289,6 +289,61 @@ async fn extract(input: &str, search: &str) -> Result<Track> {
         .context("No playable track matched the request.")
 }
 
+pub async fn related(seed: &Track, recent: &[String]) -> Result<Track> {
+    if let Some(id) = Url::parse(&seed.url).ok().and_then(|url| youtube_id(&url)) {
+        let url = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
+        let mut cmd = Command::new(downloader());
+        cmd.args([
+            "--ignore-config",
+            "--flat-playlist",
+            "--yes-playlist",
+            "--playlist-end",
+            "20",
+            "--skip-download",
+            "--dump-single-json",
+            "--socket-timeout",
+            "7",
+            "--retries",
+            "0",
+            "--ies",
+            EXTRACTORS,
+            "--",
+            &url,
+        ]);
+        if let Ok(bytes) = bounded_output(cmd, 2 * 1024 * 1024, 20).await {
+            if let Ok(results) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                for candidate in results["entries"].as_array().into_iter().flatten() {
+                    let Some(raw) = candidate["url"]
+                        .as_str()
+                        .or_else(|| candidate["webpage_url"].as_str())
+                    else {
+                        continue;
+                    };
+                    let Ok(url) = playable_url(raw) else {
+                        continue;
+                    };
+                    if url == seed.url || recent.contains(&url) {
+                        continue;
+                    }
+                    if let Ok(track) = extract(&url, "").await {
+                        return Ok(track);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let track = extract(
+        &format!("ytsearch8:{} songs", seed.uploader),
+        &seed.uploader,
+    )
+    .await?;
+    if track.url == seed.url || recent.contains(&track.url) {
+        bail!("No new related track was found.");
+    }
+    Ok(track)
+}
+
 pub fn stream(track: &Track) -> Result<Input> {
     let media_url = if track.attachment {
         track.url.clone()
@@ -397,6 +452,17 @@ mod tests {
         ] {
             assert!(playable_url(url).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn media_subprocess_is_bounded() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'a bounded stream'"]);
+        assert!(bounded_output(command, 2, 4).await.is_err());
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        assert!(bounded_output(command, 50, 1).await.is_err());
     }
 
     #[test]

@@ -75,29 +75,27 @@ pub async fn state(data: &Data, guild: GuildId) -> Arc<Mutex<Player>> {
 }
 
 pub struct Voice {
-    pub discord: DiscordContext,
+    manager: Weak<songbird::Songbird>,
     pub guild: GuildId,
     channel: ChannelId,
     player: Weak<Mutex<Player>>,
     store: Store,
-    http: reqwest::Client,
 }
 
 impl Voice {
     pub fn new(
-        discord: &DiscordContext,
+        manager: &Arc<songbird::Songbird>,
         data: &Data,
         guild: GuildId,
         channel: ChannelId,
         player: &Arc<Mutex<Player>>,
     ) -> Self {
         Self {
-            discord: discord.clone(),
+            manager: Arc::downgrade(manager),
             guild,
             channel,
             player: Arc::downgrade(player),
             store: data.store.clone(),
-            http: data.http.clone(),
         }
     }
 
@@ -108,9 +106,7 @@ impl Voice {
         input: songbird::input::Input,
         buffered: bool,
     ) -> Result<()> {
-        let manager = songbird::get(&self.discord)
-            .await
-            .context("Voice is unavailable.")?;
+        let manager = self.manager.upgrade().context("Voice is unavailable.")?;
         let call = manager
             .get(self.guild)
             .context("The voice session has ended.")?;
@@ -220,23 +216,17 @@ impl TrackFinished {
         }
         if state.autodj && state.upcoming.is_empty() && !self.failed {
             if let Some(seed) = state.station.clone() {
-                let query = format!("{} songs", seed.uploader);
+                let recent = state.related.iter().cloned().collect::<Vec<_>>();
                 drop(state);
-                let next = tokio::time::timeout(
-                    Duration::from_secs(35),
-                    media::resolve(&query, &self.voice.http),
-                )
-                .await;
+                let next =
+                    tokio::time::timeout(Duration::from_secs(55), media::related(&seed, &recent))
+                        .await;
                 state = player.lock().await;
                 if state.generation != self.generation || state.current.is_some() {
                     return Ok(());
                 }
                 if state.autodj && state.upcoming.is_empty() {
-                    if let Some(track) = next
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|tracks| tracks.into_iter().next())
-                    {
+                    if let Ok(Ok(track)) = next {
                         if track.url != seed.url && !state.related.contains(&track.url) {
                             state.related.push_back(track.url.clone());
                             if state.related.len() > 20 {
@@ -290,14 +280,18 @@ pub async fn enqueue(
     state.autodj = data.store.autodj(guild.get()).await?;
     let count = tracks.len();
     for track in tracks {
-        if let Err(error) = data.store.request(guild.get(), track.clone()).await {
-            let _ = error;
+        if data
+            .store
+            .request(guild.get(), track.clone())
+            .await
+            .is_err()
+        {
             tracing::warn!("request statistics write failed");
         }
         state.upcoming.push_back(track);
     }
     if state.current.is_none() {
-        let voice = Arc::new(Voice::new(discord, data, guild, channel, &player));
+        let voice = Arc::new(Voice::new(&manager, data, guild, channel, &player));
         voice.advance(&mut state).await?;
         if state.current.is_none() {
             bail!("Could not start playback.");

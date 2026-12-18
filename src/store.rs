@@ -212,10 +212,13 @@ impl Store {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let id = playlist_id(&tx, guild, user, &name)?;
             let rows = tx.execute(
-                "DELETE FROM playlist_tracks WHERE id=(SELECT id FROM playlist_tracks
-                WHERE playlist_id=?1 ORDER BY position,id LIMIT 1 OFFSET ?2)",
-                params![id, position - 1],
+                "DELETE FROM playlist_tracks WHERE playlist_id=?1 AND position=?2",
+                params![id,position],
             )?;
+            if rows > 0 {
+                tx.execute("UPDATE playlist_tracks SET position=position-1 WHERE playlist_id=?1 AND position>?2",
+                    params![id,position])?;
+            }
             tx.commit()?;
             Ok(rows > 0)
         })

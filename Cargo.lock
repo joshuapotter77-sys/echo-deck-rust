@@ -731,6 +731,7 @@ dependencies = [
  "dotenvy",
  "poise",
  "rand 0.9.5",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",
