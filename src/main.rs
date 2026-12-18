@@ -74,14 +74,21 @@ async fn play(
     let result = player::enqueue(ctx.serenity_context(), ctx.data(), guild, channel, tracks).await;
     match result {
         Ok(_) => {
-            ctx.send(
-                poise::CreateReply::default()
-                    .ephemeral(true)
-                    .embed(ui::player_embed(ctx.data(), guild).await)
-                    .components(ui::buttons()),
-            )
-            .await?;
-            Ok(())
+            if ui::publish_player(ctx.serenity_context(), ctx.data(), guild, ctx.channel_id())
+                .await
+                .is_err()
+            {
+                tracing::warn!("could not publish the voice controller");
+                ctx.send(
+                    poise::CreateReply::default()
+                        .ephemeral(true)
+                        .embed(ui::player_embed(ctx.data(), guild).await)
+                        .components(ui::buttons()),
+                )
+                .await?;
+                return Ok(());
+            }
+            ui::private(ctx, "Request queued.").await
         }
         Err(error) => ui::private(ctx, ui::safe_error(&error)).await,
     }

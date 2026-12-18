@@ -1,6 +1,8 @@
 use crate::{media::Track, player, store::display, voice_channel, BotContext, Data, NAME};
 use anyhow::{bail, Context as _, Result};
 use serenity::all::*;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 
 const PREFIX: &str = "music:";
 const ACTIONS: &[(&str, &str)] = &[
@@ -119,6 +121,10 @@ fn track_text(track: &Track) -> String {
 
 pub async fn player_embed(data: &Data, guild: GuildId) -> CreateEmbed {
     let state = player::state(data, guild).await;
+    render_player(&state).await
+}
+
+async fn render_player(state: &Mutex<player::Player>) -> CreateEmbed {
     let (current, upcoming) = {
         let state = state.lock().await;
         let current = state.current.as_ref().map(|playing| {
@@ -136,7 +142,10 @@ pub async fn player_embed(data: &Data, guild: GuildId) -> CreateEmbed {
             .collect::<Vec<_>>();
         (current, upcoming)
     };
-    let mut embed = CreateEmbed::new().colour(0xff1493).title(NAME);
+    let mut embed = CreateEmbed::new()
+        .colour(0xff1493)
+        .title(NAME)
+        .timestamp(Timestamp::now());
     if let Some((track, handle, paused)) = current {
         let elapsed =
             tokio::time::timeout(std::time::Duration::from_millis(300), handle.get_info())
@@ -156,6 +165,85 @@ pub async fn player_embed(data: &Data, guild: GuildId) -> CreateEmbed {
         embed = embed.field("Up next", upcoming.join("\n"), false);
     }
     embed.footer(CreateEmbedFooter::new("ECHO DECK • Music"))
+}
+
+pub async fn publish_player(
+    ctx: &Context,
+    data: &Data,
+    guild: GuildId,
+    channel: ChannelId,
+) -> Result<()> {
+    let state = player::state(data, guild).await;
+    {
+        let mut locked = state.lock().await;
+        if locked.panel_active {
+            return Ok(());
+        }
+        locked.panel_active = true;
+    }
+    let created = channel
+        .send_message(
+            &ctx.http,
+            CreateMessage::new()
+                .embed(render_player(&state).await)
+                .components(buttons())
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await;
+    let message = match created {
+        Ok(message) => message.id,
+        Err(error) => {
+            state.lock().await.panel_active = false;
+            return Err(error.into());
+        }
+    };
+    let target = Arc::downgrade(&state);
+    let http = ctx.http.clone();
+    tokio::spawn(async move {
+        let mut idle = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let Some(state) = target.upgrade() else {
+                let _ = channel
+                    .edit_message(
+                        &http,
+                        message,
+                        EditMessage::new()
+                            .embed(
+                                CreateEmbed::new()
+                                    .title(NAME)
+                                    .description("Voice disconnected."),
+                            )
+                            .components(Vec::new()),
+                    )
+                    .await;
+                break;
+            };
+            let empty = {
+                let state = state.lock().await;
+                state.current.is_none() && state.upcoming.is_empty()
+            };
+            idle = if empty { idle + 1 } else { 0 };
+            let ended = idle >= 6;
+            let components = if ended { Vec::new() } else { buttons() };
+            let success = channel
+                .edit_message(
+                    &http,
+                    message,
+                    EditMessage::new()
+                        .embed(render_player(&state).await)
+                        .components(components)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await
+                .is_ok();
+            if ended || !success {
+                state.lock().await.panel_active = false;
+                break;
+            }
+        }
+    });
+    Ok(())
 }
 
 fn rows(values: Vec<String>) -> String {
@@ -188,6 +276,7 @@ struct Action<'a> {
     guild: GuildId,
     user: &'a User,
     manager: bool,
+    text_channel: ChannelId,
 }
 
 impl Action<'_> {
@@ -216,6 +305,12 @@ impl Action<'_> {
         let channel = voice_channel(self.ctx, self.guild, self.user.id)
             .context("Join a voice channel first.")?;
         let count = player::enqueue(self.ctx, self.data, self.guild, channel, tracks).await?;
+        if publish_player(self.ctx, self.data, self.guild, self.text_channel)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not publish the voice controller");
+        }
         Ok(format!("Queued {count} track(s)."))
     }
 
@@ -521,6 +616,7 @@ async fn component(ctx: &Context, data: &Data, i: &ComponentInteraction) -> Resu
         guild,
         user: &i.user,
         manager: may_manage(i.member.as_ref()),
+        text_channel: i.channel_id,
     };
     if needs_modal(id) && (id != "volume" || action.manager) {
         i.create_response(&ctx.http, CreateInteractionResponse::Modal(modal(id)))
@@ -578,6 +674,7 @@ async fn submitted(ctx: &Context, data: &Data, i: &ModalInteraction) -> Result<(
         guild,
         user: &i.user,
         manager: may_manage(i.member.as_ref()),
+        text_channel: i.channel_id,
     };
     let result = action.run(id, value, extra).await;
     i.edit_response(
